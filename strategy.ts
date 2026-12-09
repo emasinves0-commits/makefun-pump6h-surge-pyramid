@@ -28,19 +28,29 @@
 //     more distinct buyers, at least 1.8 SOL of short-window net
 //     inflow, reserve up by half — the organic signature of a run
 //     that reaches graduation, taken at a modestly boosted stake.
+//   * A reserve-velocity sleeve: mid-curve coins (25-65 SOL of
+//     reserve, age 60-350 slots) whose reserve growth is accelerating
+//     while short-window flow stays positive — the moderate-growth
+//     winner window, entered before the reclaim prints.
 //   * Profit-gated flat adds: a pyramid add needs the position at
 //     least 5% ahead and a fresh 2% price step; growing the add size
 //     with profit was tested and rejected — it buys the top of the
 //     move it is chasing.
+//   * A faster guardrail-probe pace (60 coins by the 3-hour mark,
+//     re-entry 60 slots after a winning exit): the probes keep the
+//     coin count far above the 20-coin bar and the median window
+//     improved with them.
 //
 // Exits ride graduations: a -15% hard stop, the +120% tranche, the
 // 30% trail, plus creator-sell, flow-fade, big-sell, staleness and
-// maximum-hold exits. Selling into the graduation itself (a lock at
-// 65 SOL of reserve, a full exit at 80) was tested and rejected: it
-// cuts the right tail the ranking pays for. The drawdown governor
-// halves stakes from 5% drawdown and stops entries at 15%, far inside
-// the 50% guardrail. Guardrail probes on deep quiet curves keep the
-// round-tripped coin count on pace for the 20-coin bar.
+// maximum-hold exits. Deep into a profitable graduation (reserve at
+// least 50 SOL, position at least +50%) the bot holds through the
+// completion instead of trailing out of it, exiting only on a 45%
+// collapse from peak value or as the curve completes at 84 SOL;
+// selling into the graduation (a lock at 65, an exit at 80) was
+// tested and rejected — it cuts the right tail the ranking pays for.
+// The drawdown governor halves stakes from 5% drawdown and stops
+// entries at 15%, far inside the 50% guardrail.
 //
 // Determinism is a hard requirement: no clock, no environment, no
 // random source. Elapsed time comes from event timestamps, scans walk
@@ -96,6 +106,9 @@ export interface Params {
   gradLockRq: number;
   gradLockPart: number;
   gradExitRq: number;
+  gradHoldRq: number;
+  velMinNetSol: number;
+  velStakeMul: number;
   fadeNetSol: number;
   bigSellShare: number;
   creatorSellSol: number;
@@ -113,6 +126,8 @@ export interface Params {
   ddFlatten: number;
   targetCoins: number;
   paceSecs: number;
+  mainCapLiftCoins: number;
+  probeCutRatio: number;
   probeSol: number;
   probeMinRqSol: number;
   probeMinTrades: number;
@@ -155,7 +170,7 @@ export const DEFAULT_PARAMS: Params = {
   dipMin: 0.08,
   dipMax: 0.3,
   maxSellRatio: 0.4,
-  initialSol: 0.2,
+  initialSol: 0.3,
   addSol: 0.15,
   addStep: 0.02,
   addMinProfit: 1.05,
@@ -175,13 +190,16 @@ export const DEFAULT_PARAMS: Params = {
   gradLockRq: 999,
   gradLockPart: 0.4,
   gradExitRq: 999,
-  fadeNetSol: 0.35,
+  gradHoldRq: 50,
+  velMinNetSol: 0.5,
+  velStakeMul: 1.3,
+  fadeNetSol: 0.25,
   bigSellShare: 0.1,
   creatorSellSol: 0.05,
   maxHold: 12000,
   staleSlots: 1200,
   cooldown: 200,
-  cooldownWin: 200,
+  cooldownWin: 60,
   maxEntries: 3,
   maxMain: 4,
   maxExposureSol: 5.0,
@@ -190,8 +208,10 @@ export const DEFAULT_PARAMS: Params = {
   ddResumeScale: 0.4,
   ddHardStop: 0.15,
   ddFlatten: 0.28,
-  targetCoins: 34,
+  targetCoins: 60,
   paceSecs: 10800,
+  mainCapLiftCoins: 24,
+  probeCutRatio: 1.3,
   probeSol: 0.012,
   probeMinRqSol: 12,
   probeMinTrades: 25,
@@ -211,7 +231,7 @@ const LAMPORTS_PER_SOL = 1e9;
 const CURVE_FEE_BPS = 140;
 const GRADUATION_RIDE_LAMPORTS = 50_000_000_000n;
 const TAPE_KEEP = 600;
-const MAIN_CAP_LIFT_COINS = 24;
+const MAIN_CAP_LIFT_COINS_FALLBACK = 24;
 const MIN_PROBE_LAMPORTS = 10_000_000n;
 
 interface TapeRow {
@@ -629,6 +649,17 @@ export function createStrategy(p: Params) {
         exitPositionFully(mint, inProfit);
         continue;
       }
+      // Graduation hold: deep into a profitable graduation run the
+      // ordinary trail sells the tail the ranking pays for. Hold
+      // through it, exiting only on a 45% collapse from the peak
+      // value or as the curve completes.
+      const gradHolding = reserveNow >= (p.gradHoldRq ?? 999) && costBasis > 0 && valueNow >= costBasis * 1.5;
+      if (gradHolding) {
+        if (reserveNow >= 84 || valueNow <= holding.peakValue * 0.55) {
+          exitPositionFully(mint, inProfit);
+        }
+        continue;
+      }
       if (costBasis > 0 && valueNow <= costBasis * (1 - p.stopLoss)) {
         exitPositionFully(mint, false);
         continue;
@@ -819,7 +850,22 @@ export function createStrategy(p: Params) {
           shortFlow.distinctBuyers >= 4 &&
           priceRise <= p.maxUp;
 
-        if (!momentumShape && !surgeShape && !dipShape && !waveShape && !flushShape) continue;
+        // Reserve-velocity recovery: a mid-curve coin (25-65 SOL,
+        // age 60-350) whose reserve growth is accelerating while
+        // short-window flow stays positive — the moderate-growth
+        // winner window, entered before the reclaim prints.
+        const velShape =
+          reserveSol >= 25 &&
+          reserveSol <= 65 &&
+          slot - track.bornSlot >= 60 &&
+          slot - track.bornSlot <= 350 &&
+          reserveGrowth >= 0.15 &&
+          shortFlow.netFlow >= (p.velMinNetSol ?? 999) &&
+          shortFlow.distinctBuyers >= 5 &&
+          windowFlow.highestPrice > 0 &&
+          windowFlow.latestPrice >= windowFlow.highestPrice * 0.85;
+
+        if (!momentumShape && !surgeShape && !dipShape && !waveShape && !flushShape && !velShape) continue;
 
         const score =
           windowFlow.netFlow +
@@ -827,6 +873,7 @@ export function createStrategy(p: Params) {
           windowFlow.distinctBuyers * 0.15 +
           shortFlow.distinctBuyers * 0.1 +
           (surgeShape ? 2.0 : 0) +
+          (velShape ? 1.4 : 0) +
           (waveShape ? 1.2 : 0) +
           (dipShape ? 0.8 : 0) +
           (flushShape ? 1.6 : 0);
@@ -834,9 +881,11 @@ export function createStrategy(p: Params) {
           ? p.surgeStakeMul
           : flushShape
             ? p.flushStakeMul
-            : waveShape
-              ? p.waveStakeMul
-              : 1;
+            : velShape
+              ? (p.velStakeMul ?? 1.3)
+              : waveShape
+                ? p.waveStakeMul
+                : 1;
         candidates.push({
           mint: track.mint,
           score,
@@ -847,7 +896,7 @@ export function createStrategy(p: Params) {
       }
 
       candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
-      const mainCapNow = roundTripped.size < MAIN_CAP_LIFT_COINS ? Math.min(p.maxMain, 3) : p.maxMain;
+      const mainCapNow = roundTripped.size < (p.mainCapLiftCoins ?? MAIN_CAP_LIFT_COINS_FALLBACK) ? Math.min(p.maxMain, 3) : p.maxMain;
 
       for (const candidate of candidates) {
         if (mainPositionsOpen >= mainCapNow) break;
@@ -897,7 +946,7 @@ export function createStrategy(p: Params) {
         const costBasis = Number(accountHolding.cost_lamports) / LAMPORTS_PER_SOL;
         if (costBasis <= 0) continue;
         const valueRatio = liquidationValueSol(state, mint) / costBasis;
-        if (valueRatio >= 1.3) continue;
+        if (valueRatio >= (p.probeCutRatio ?? 1.3)) continue;
         if (weakestMint === null || valueRatio < weakestRatio) {
           weakestMint = mint;
           weakestRatio = valueRatio;
